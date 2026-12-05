@@ -740,10 +740,8 @@ async fn test_limit_aware_loading_with_filters() {
     assert_eq!(batch.num_rows(), 5, "Filter + LIMIT should work correctly");
 }
 
-/// Test that verifies dictionary array sizes are correctly limited when combining filter + LIMIT
-/// TODO: Filter is being applied to wrong coordinate - needs investigation
+/// Verify dictionary array sizes when combining a coordinate filter and a LIMIT.
 #[tokio::test]
-#[ignore]
 async fn test_filter_plus_limit_dictionary_sizes() {
     use arrow::datatypes::Int16Type;
 
@@ -759,7 +757,7 @@ async fn test_filter_plus_limit_dictionary_sizes() {
     //           lon should be limited
     let batch = execute_query_single(
         &ctx,
-        "SELECT time, lat, lon, temperature FROM data WHERE lat = 5.0 LIMIT 5",
+        "SELECT time, lat, lon, temperature FROM data WHERE lat = 5 LIMIT 5",
     )
     .await;
 
