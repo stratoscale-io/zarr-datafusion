@@ -8,7 +8,7 @@
 //! and (in Phase 7.2) only *reports* the opportunity. The rewrite lands in 7.3.
 //!
 //! Pushable shape (this phase):
-//! - aggregates are `SUM`/`COUNT`/`AVG`/`MIN`/`MAX`, none `DISTINCT`;
+//! - aggregates are `SUM`/`COUNT`/`AVG`/`MIN`/`MAX`, without `DISTINCT` or `FILTER`;
 //! - each aggregate argument is a **bare data-variable column**, modulo casts (or
 //!   `COUNT(*)`/`COUNT(coord)`). An argument that *computes* over an array, such as
 //!   `AVG(sst - 273.15)`, is declined: `AggSpec` can only name an array, so pushing
@@ -59,10 +59,14 @@ pub struct PushdownCandidate {
 /// Decide whether `agg` directly over `zarr` is a pushable-shape aggregate.
 ///
 /// Returns `None` (decline) when the store metadata is absent, any aggregate is
-/// `DISTINCT` or an unsupported function, an aggregate reads a coordinate (other
+/// `DISTINCT`, filtered, or an unsupported function, an aggregate reads a coordinate (other
 /// than `COUNT`), or a `GROUP BY` key isn't a bare coordinate column. Pure and
 /// side-effect-free — the caller decides what to do with a recognized candidate.
 pub fn recognize(agg: &AggregateExec, zarr: &ZarrExec) -> Option<PushdownCandidate> {
+    // AggSpec cannot represent a per-aggregate predicate.
+    if agg.filter_expr().iter().any(Option::is_some) {
+        return None;
+    }
     let meta = zarr.store_meta()?;
     let coord_axis: HashMap<&str, usize> = meta
         .coords

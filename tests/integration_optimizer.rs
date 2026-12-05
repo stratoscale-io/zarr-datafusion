@@ -57,6 +57,7 @@ async fn test_optimizer_count_with_aggregate_filter() {
 
     for count in ["COUNT(*)", "COUNT(temperature)"] {
         let empty = format!("SELECT {count} FILTER (WHERE temperature > 100) FROM data");
+        assert_has_zarr_exec(&get_physical_plan(&ctx, &empty).await);
         assert_eq!(get_scalar_i64(&execute_query_single(&ctx, &empty).await), 0);
 
         let all = format!("SELECT {count} FILTER (WHERE temperature <= 100) FROM data");
