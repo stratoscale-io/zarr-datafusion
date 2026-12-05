@@ -251,6 +251,10 @@ fn extract_count_info(expr: &Expr) -> Option<(bool, Option<String>)> {
                 trace!(func_name = %func.name(), "Not a count function");
                 return None;
             }
+            if params.filter.is_some() {
+                debug!("Aggregate FILTER changes the count");
+                return None;
+            }
             // Check if count(*) or count(column)
             match params.args.first() {
                 Some(Expr::Literal(_, _)) => Some((true, None)), // count(1) or count(null)
