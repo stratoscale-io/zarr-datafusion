@@ -740,83 +740,45 @@ async fn test_limit_aware_loading_with_filters() {
     assert_eq!(batch.num_rows(), 5, "Filter + LIMIT should work correctly");
 }
 
-/// Test that verifies dictionary array sizes are correctly limited when combining filter + LIMIT
-/// TODO: Filter is being applied to wrong coordinate - needs investigation
+/// Verify dictionaries and returned values for a coordinate filter with LIMIT.
 #[tokio::test]
-#[ignore]
 async fn test_filter_plus_limit_dictionary_sizes() {
+    use arrow::array::{DictionaryArray, Int64Array};
     use arrow::datatypes::Int16Type;
+    use std::collections::BTreeSet;
 
     let ctx = create_test_context();
     register_zarr_table(&ctx, "data", SYNTHETIC_V3);
 
-    // Query with filter on lat and LIMIT 5
-    // Coordinates: time(7), lat(10), lon(10)
-    // Filter: lat = 5.0 (matches 1 lat value)
-    // LIMIT: 5
-    // Expected: time should be limited (since no filter on it)
-    //           lat should use all values (filtered coord)
-    //           lon should be limited
+    // The synthetic fixture stores latitude as int64.
     let batch = execute_query_single(
         &ctx,
-        "SELECT time, lat, lon, temperature FROM data WHERE lat = 5.0 LIMIT 5",
+        "SELECT time, lat, lon, temperature FROM data WHERE lat = 5 LIMIT 5",
     )
     .await;
+    assert_eq!(batch.num_rows(), 5);
 
-    assert_eq!(batch.num_rows(), 5, "Should return 5 rows");
+    let coordinates: Vec<_> = (0..3)
+        .map(|i| {
+            batch
+                .column(i)
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int16Type>>()
+                .expect("coordinate columns should use 16-bit dictionary keys")
+        })
+        .collect();
+    let (time, lat, lon) = (coordinates[0], coordinates[1], coordinates[2]);
+    assert_eq!(time.values().len(), 1);
+    assert_eq!(lat.values().len(), 1);
+    let lat_values = lat.values().as_any().downcast_ref::<Int64Array>().unwrap();
+    assert!(lat.keys().iter().all(|key| key.is_some_and(|key| {
+        lat_values.value(key as usize) == 5
+    })));
 
-    // Check dictionary sizes for each coordinate column
-    // Get the time column (should be dictionary encoded)
-    let time_col = batch.column(0);
-    if let Some(dict_array) = time_col
-        .as_any()
-        .downcast_ref::<arrow::array::DictionaryArray<Int16Type>>()
-    {
-        let dict_values_len = dict_array.values().len();
-        eprintln!("time dictionary values length: {}", dict_values_len);
-        // With LIMIT 5 and no filter on time, we should load minimal time values
-        // base_limits for time with coords [7, 10, 10] and LIMIT 5:
-        // inner_size = 10*10 = 100, needed = ceil(5/100) = 1
-        // So time should have at most 1 or a small number of values, NOT 7
-        assert!(
-            dict_values_len <= 7,
-            "time dictionary should have at most 7 values (full coord size), got {}",
-            dict_values_len
-        );
-        // The ideal case is dict_values_len == 1 with LIMIT optimization
-    }
-
-    let lat_col = batch.column(1);
-    if let Some(dict_array) = lat_col
-        .as_any()
-        .downcast_ref::<arrow::array::DictionaryArray<Int16Type>>()
-    {
-        let dict_values_len = dict_array.values().len();
-        eprintln!("lat dictionary values length: {}", dict_values_len);
-        // lat has filter, so we load all values to find matches
-        // But after filtering, we should only have 1 unique lat value (lat = 5.0)
-        assert!(
-            dict_values_len >= 1,
-            "lat dictionary should have at least 1 value for the filter match"
-        );
-    }
-
-    let lon_col = batch.column(2);
-    if let Some(dict_array) = lon_col
-        .as_any()
-        .downcast_ref::<arrow::array::DictionaryArray<Int16Type>>()
-    {
-        let dict_values_len = dict_array.values().len();
-        eprintln!("lon dictionary values length: {}", dict_values_len);
-        // lon has no filter, with LIMIT 5:
-        // base_limits for lon: inner_size = 1, needed = 5
-        // So lon should have at most 5 values
-        assert!(
-            dict_values_len <= 10,
-            "lon dictionary should have at most 10 values (full coord size), got {}",
-            dict_values_len
-        );
-    }
+    // The inner-axis dictionary can retain the complete coordinate vector,
+    // but the limited result must use only five distinct longitude keys.
+    assert!(lon.values().len() <= 10);
+    assert_eq!(lon.keys().iter().flatten().collect::<BTreeSet<_>>().len(), 5);
 }
 
 #[tokio::test]
