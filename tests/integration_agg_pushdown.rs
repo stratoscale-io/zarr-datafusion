@@ -148,6 +148,20 @@ async fn global_aggregate_rewritten_to_zarr_aggregate() {
 }
 
 #[tokio::test]
+async fn aggregate_filter_is_evaluated_by_datafusion() {
+    for sql in [
+        "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE temperature > 100) AS filtered FROM t",
+        "SELECT COUNT(temperature) FILTER (WHERE temperature > 0) AS filtered FROM t",
+    ] {
+        let ctx = ctx_pushdown();
+        let expected = run(&create_baseline_context(), sql).await;
+        assert_eq!(run(&ctx, sql).await, expected, "incorrect result for {sql}");
+        let plan = get_physical_plan(&ctx, sql).await;
+        assert!(!contains_node::<ZarrAggregateExec>(&plan), "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn global_aggregates_are_value_equivalent() {
     let queries = [
         "SELECT SUM(temperature) AS v FROM t",

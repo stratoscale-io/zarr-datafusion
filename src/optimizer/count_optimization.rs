@@ -8,7 +8,7 @@
 //! The optimization is only applied when:
 //! 1. All aggregate expressions are count() functions (no sum, avg, etc.)
 //! 2. No GROUP BY clause
-//! 3. No WHERE filters
+//! 3. No WHERE filters or per-aggregate FILTER clauses
 //! 4. Statistics provide exact num_rows
 //! 5. For count(col), the column has exact null_count
 
@@ -223,8 +223,7 @@ impl OptimizerRule for CountStatisticsRule {
                     count_values.push((alias_name, count_value));
                 }
                 None => {
-                    // Not a count function - can't optimize this aggregate
-                    debug!("Skipping: found non-count aggregate function");
+                    debug!("Skipping: aggregate cannot be folded from count statistics");
                     return Ok(Transformed::no(plan));
                 }
             }
@@ -249,6 +248,10 @@ fn extract_count_info(expr: &Expr) -> Option<(bool, Option<String>)> {
         Expr::AggregateFunction(AggregateFunction { func, params }) => {
             if func.name() != "count" {
                 trace!(func_name = %func.name(), "Not a count function");
+                return None;
+            }
+            if params.filter.is_some() {
+                debug!("Aggregate FILTER changes the count");
                 return None;
             }
             // Check if count(*) or count(column)

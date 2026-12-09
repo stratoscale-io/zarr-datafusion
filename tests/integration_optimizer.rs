@@ -51,6 +51,24 @@ async fn test_optimizer_count_with_filter_not_optimized() {
 }
 
 #[tokio::test]
+async fn test_optimizer_count_with_aggregate_filter() {
+    let ctx = create_test_context();
+    let (_, meta) = register_zarr_table(&ctx, "data", SYNTHETIC_V3);
+
+    for count in ["COUNT(*)", "COUNT(temperature)"] {
+        let empty = format!("SELECT {count} FILTER (WHERE temperature > 100) FROM data");
+        assert_has_zarr_exec(&get_physical_plan(&ctx, &empty).await);
+        assert_eq!(get_scalar_i64(&execute_query_single(&ctx, &empty).await), 0);
+
+        let all = format!("SELECT {count} FILTER (WHERE temperature <= 100) FROM data");
+        assert_eq!(
+            get_scalar_i64(&execute_query_single(&ctx, &all).await) as usize,
+            meta.total_rows
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_optimizer_count_with_group_by_not_optimized() {
     let ctx = create_test_context();
     register_zarr_table(&ctx, "data", SYNTHETIC_V3);
