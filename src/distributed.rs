@@ -17,12 +17,12 @@
 use std::sync::Arc;
 
 use datafusion::common::DataFusionError;
-use datafusion::config::ConfigOptions;
 use datafusion::error::Result;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_distributed::{
-    DistributedExt, DistributedLeafExec, TaskEstimation, TaskEstimator, WorkerResolver,
+    DesiredTaskCountEvent, DesiredTaskCountEventResponse, DistributedExt, DistributedLeafExec,
+    ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse, WorkerResolver,
 };
 use url::Url;
 
@@ -67,68 +67,53 @@ impl WorkerResolver for StaticWorkerResolver {
     }
 }
 
-/// [`TaskEstimator`] that lets `datafusion-distributed` spread a partitioned
-/// [`ZarrExec`] across the worker pool.
-///
-/// Without it, the planner assigns every leaf `Maximum(1)` task, so all of a
-/// scan's partitions run on one worker. We advertise one task per partition
-/// slice (the planner caps it at the worker count) and, in `scale_up_leaf_node`,
-/// hand each task a disjoint subset of the slices.
-#[derive(Debug, Default)]
-pub struct ZarrTaskEstimator;
+/// Lets `datafusion-distributed` spread a partitioned [`ZarrExec`] across the
+/// worker pool: one task per partition slice, which the planner caps at the
+/// worker count. Without it, every leaf gets one task, so all of a scan's
+/// partitions run on one worker.
+pub fn zarr_desired_task_count(
+    ev: DesiredTaskCountEvent,
+) -> Option<Result<DesiredTaskCountEventResponse>> {
+    let exec = ev.plan.downcast_ref::<ZarrExec>()?;
+    // < 2 slices: no gain from a network boundary.
+    let n = exec.partitions().len();
+    (n >= 2).then(|| Ok(DesiredTaskCountEventResponse::soft(n)))
+}
 
-impl TaskEstimator for ZarrTaskEstimator {
-    fn task_estimation(
-        &self,
-        plan: &Arc<dyn ExecutionPlan>,
-        _cfg: &ConfigOptions,
-    ) -> Option<TaskEstimation> {
-        let exec = plan.downcast_ref::<ZarrExec>()?;
-        // Distribute only when there are >= 2 slices to spread; otherwise let the
-        // default `Maximum(1)` apply (no gain from a network boundary). `desired`
-        // is a soft hint the planner caps at the available worker count.
-        let n = exec.partitions().len();
-        (n >= 2).then(|| TaskEstimation::desired(n))
+/// Hands each of a [`ZarrExec`]'s tasks a disjoint subset of its slices.
+pub fn zarr_scale_up_leaf_node(
+    ev: ScaleUpLeafNodeEvent,
+) -> Option<Result<ScaleUpLeafNodeEventResponse>> {
+    let exec = ev.plan.downcast_ref::<ZarrExec>()?;
+    let specs = exec.partitions();
+    if specs.len() < 2 || ev.task_count <= 1 {
+        return None;
     }
 
-    fn scale_up_leaf_node(
-        &self,
-        plan: &Arc<dyn ExecutionPlan>,
-        task_count: usize,
-        _cfg: &ConfigOptions,
-    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        let Some(exec) = plan.downcast_ref::<ZarrExec>() else {
-            return Ok(None);
-        };
-        let specs = exec.partitions();
-        if specs.len() < 2 || task_count <= 1 {
-            return Ok(None); // nothing to distribute
-        }
+    // Caches are dropped (`None`): the codec drops them on the wire anyway and
+    // each worker rebuilds the store from `path`.
+    let variants = distribute_specs_across_tasks(specs, ev.task_count)
+        .into_iter()
+        .map(|group| {
+            Arc::new(
+                ZarrExec::new(
+                    exec.schema().clone(),
+                    exec.path().to_string(),
+                    exec.projection().cloned(),
+                    exec.limit(),
+                    None,
+                    exec.coord_filters().cloned(),
+                    None,
+                )
+                .with_partitions(group)
+                .with_store_kind(exec.store_kind().clone()),
+            ) as Arc<dyn ExecutionPlan>
+        });
 
-        // One per-task ZarrExec variant, each holding a disjoint (padded) subset
-        // of the slices. Caches are dropped (`None`): the codec drops them on the
-        // wire anyway and each worker rebuilds the store from `path`.
-        let variants = distribute_specs_across_tasks(specs, task_count)
-            .into_iter()
-            .map(|group| {
-                Arc::new(
-                    ZarrExec::new(
-                        exec.schema().clone(),
-                        exec.path().to_string(),
-                        exec.projection().cloned(),
-                        exec.limit(),
-                        None,
-                        exec.coord_filters().cloned(),
-                        None,
-                    )
-                    .with_partitions(group)
-                    .with_store_kind(exec.store_kind().clone()),
-                ) as Arc<dyn ExecutionPlan>
-            });
-
-        let leaf = DistributedLeafExec::try_new(Arc::clone(plan), variants)?;
-        Ok(Some(Arc::new(leaf)))
-    }
+    Some(
+        DistributedLeafExec::try_new(Arc::clone(ev.plan), variants)
+            .map(|leaf| ScaleUpLeafNodeEventResponse::new(Arc::new(leaf))),
+    )
 }
 
 /// Register the Zarr physical codec and task estimator on a session builder.
@@ -141,7 +126,8 @@ impl TaskEstimator for ZarrTaskEstimator {
 pub fn configure_distributed_builder(builder: SessionStateBuilder) -> SessionStateBuilder {
     builder
         .with_distributed_user_codec(ZarrPhysicalCodec)
-        .with_distributed_task_estimator(ZarrTaskEstimator)
+        .with_distributed_desired_task_count_handler(zarr_desired_task_count)
+        .with_distributed_scale_up_leaf_node_handler(zarr_scale_up_leaf_node)
 }
 
 #[cfg(test)]
@@ -149,7 +135,30 @@ mod tests {
     use super::*;
     use crate::physical_plan::partition::PartitionSpec;
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::config::SessionConfig;
     use datafusion::physical_plan::empty::EmptyExec;
+
+    fn desired(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+        let session_config = SessionConfig::new();
+        let ev = DesiredTaskCountEvent {
+            plan,
+            session_config: &session_config,
+        };
+        zarr_desired_task_count(ev).map(|r| r.unwrap().task_count.get_soft() as usize)
+    }
+
+    fn scale_up(
+        plan: &Arc<dyn ExecutionPlan>,
+        task_count: usize,
+    ) -> Option<Arc<dyn ExecutionPlan>> {
+        let session_config = SessionConfig::new();
+        let ev = ScaleUpLeafNodeEvent {
+            plan,
+            task_count,
+            session_config: &session_config,
+        };
+        zarr_scale_up_leaf_node(ev).map(|r| r.unwrap().plan)
+    }
 
     /// A `ZarrExec` carrying `n` single-chunk partition slices `[i, i+1)`.
     fn zarr_with_partitions(n: u64) -> Arc<dyn ExecutionPlan> {
@@ -175,37 +184,27 @@ mod tests {
     #[test]
     fn estimates_one_task_per_partition() {
         let plan = zarr_with_partitions(7);
-        let est = ZarrTaskEstimator
-            .task_estimation(&plan, &ConfigOptions::default())
-            .expect("ZarrExec with >=2 partitions should estimate");
-        assert_eq!(est.task_count.as_usize(), 7);
+        assert_eq!(desired(&plan), Some(7));
     }
 
     #[test]
     fn no_estimation_for_single_partition() {
         // <2 slices: nothing to distribute, let the default Maximum(1) apply.
         let plan = zarr_with_partitions(1);
-        assert!(ZarrTaskEstimator
-            .task_estimation(&plan, &ConfigOptions::default())
-            .is_none());
+        assert!(desired(&plan).is_none());
     }
 
     #[test]
     fn no_estimation_for_non_zarr_leaf() {
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
         let plan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
-        assert!(ZarrTaskEstimator
-            .task_estimation(&plan, &ConfigOptions::default())
-            .is_none());
+        assert!(desired(&plan).is_none());
     }
 
     #[test]
     fn scale_up_splits_into_uniform_disjoint_variants() {
         let plan = zarr_with_partitions(7);
-        let scaled = ZarrTaskEstimator
-            .scale_up_leaf_node(&plan, 3, &ConfigOptions::default())
-            .unwrap()
-            .expect("should produce a DistributedLeafExec");
+        let scaled = scale_up(&plan, 3).expect("should produce a DistributedLeafExec");
         let leaf = scaled
             .downcast_ref::<DistributedLeafExec>()
             .expect("scaled node should be a DistributedLeafExec");
@@ -244,9 +243,6 @@ mod tests {
     fn scale_up_single_task_is_noop() {
         // task_count == 1: nothing to distribute, leave the plan unchanged.
         let plan = zarr_with_partitions(7);
-        assert!(ZarrTaskEstimator
-            .scale_up_leaf_node(&plan, 1, &ConfigOptions::default())
-            .unwrap()
-            .is_none());
+        assert!(scale_up(&plan, 1).is_none());
     }
 }

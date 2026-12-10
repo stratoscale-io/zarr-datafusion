@@ -25,7 +25,7 @@ use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Extension, LogicalPlan};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
-use datafusion_proto::physical_plan::PhysicalExtensionCodec;
+use datafusion_proto::physical_plan::{PhysicalExtensionCodec, PhysicalProtoConverterExtension};
 use datafusion_proto::protobuf;
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -271,6 +271,7 @@ impl PhysicalExtensionCodec for ZarrPhysicalCodec {
         buf: &[u8],
         inputs: &[Arc<dyn ExecutionPlan>],
         _ctx: &TaskContext,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if let Ok(ZarrSinkDto { zarr_sink: f }) = serde_json::from_slice(buf) {
             let [input] = inputs else {
@@ -295,7 +296,12 @@ impl PhysicalExtensionCodec for ZarrPhysicalCodec {
         Ok(Arc::new(dto.into_exec()?))
     }
 
-    fn try_encode(&self, node: Arc<dyn ExecutionPlan>, buf: &mut Vec<u8>) -> Result<()> {
+    fn try_encode(
+        &self,
+        node: Arc<dyn ExecutionPlan>,
+        buf: &mut Vec<u8>,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<()> {
         let sink = node
             .downcast_ref::<DataSinkExec>()
             .and_then(|exec| exec.sink().downcast_ref::<ZarrDataSink>());
@@ -417,6 +423,7 @@ impl LogicalExtensionCodec for ZarrLogicalCodec {
 mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field};
+    use datafusion_proto::physical_plan::DefaultPhysicalProtoConverter;
 
     fn sample_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
@@ -531,10 +538,16 @@ mod tests {
 
         let mut buf = Vec::new();
         codec
-            .try_encode(Arc::new(exec) as Arc<dyn ExecutionPlan>, &mut buf)
+            .try_encode(
+                Arc::new(exec) as Arc<dyn ExecutionPlan>,
+                &mut buf,
+                &DefaultPhysicalProtoConverter {},
+            )
             .unwrap();
 
-        let decoded = codec.try_decode(&buf, &[], &ctx).unwrap();
+        let decoded = codec
+            .try_decode(&buf, &[], &ctx, &DefaultPhysicalProtoConverter {})
+            .unwrap();
         let decoded = decoded.downcast_ref::<ZarrExec>().unwrap();
 
         assert_eq!(decoded.path(), "gs://bucket/data.zarr");
@@ -618,10 +631,19 @@ mod tests {
             let codec = ZarrPhysicalCodec;
             let mut buf = Vec::new();
             codec
-                .try_encode(Arc::new(exec) as Arc<dyn ExecutionPlan>, &mut buf)
+                .try_encode(
+                    Arc::new(exec) as Arc<dyn ExecutionPlan>,
+                    &mut buf,
+                    &DefaultPhysicalProtoConverter {},
+                )
                 .unwrap();
             let decoded = codec
-                .try_decode(&buf, &[], &TaskContext::default())
+                .try_decode(
+                    &buf,
+                    &[],
+                    &TaskContext::default(),
+                    &DefaultPhysicalProtoConverter {},
+                )
                 .unwrap();
             assert_eq!(
                 decoded.downcast_ref::<ZarrExec>().unwrap().store_kind(),
@@ -649,6 +671,7 @@ mod tests {
                 &serde_json::to_vec(&json).unwrap(),
                 &[],
                 &TaskContext::default(),
+                &DefaultPhysicalProtoConverter {},
             )
             .unwrap();
         assert_eq!(
@@ -682,9 +705,15 @@ mod tests {
         let ctx = TaskContext::default();
         let mut buf = Vec::new();
         codec
-            .try_encode(Arc::new(exec) as Arc<dyn ExecutionPlan>, &mut buf)
+            .try_encode(
+                Arc::new(exec) as Arc<dyn ExecutionPlan>,
+                &mut buf,
+                &DefaultPhysicalProtoConverter {},
+            )
             .unwrap();
-        let decoded = codec.try_decode(&buf, &[], &ctx).unwrap();
+        let decoded = codec
+            .try_decode(&buf, &[], &ctx, &DefaultPhysicalProtoConverter {})
+            .unwrap();
         let decoded = decoded.downcast_ref::<ZarrExec>().unwrap();
 
         // The slices AND the derived partition count must survive the wire,
@@ -722,9 +751,15 @@ mod tests {
         let ctx = TaskContext::default();
         let mut buf = Vec::new();
         codec
-            .try_encode(Arc::new(exec) as Arc<dyn ExecutionPlan>, &mut buf)
+            .try_encode(
+                Arc::new(exec) as Arc<dyn ExecutionPlan>,
+                &mut buf,
+                &DefaultPhysicalProtoConverter {},
+            )
             .unwrap();
-        let decoded = codec.try_decode(&buf, &[], &ctx).unwrap();
+        let decoded = codec
+            .try_decode(&buf, &[], &ctx, &DefaultPhysicalProtoConverter {})
+            .unwrap();
         let decoded = decoded.downcast_ref::<ZarrExec>().unwrap();
 
         assert_eq!(decoded.partitions(), specs.as_slice());
@@ -750,9 +785,15 @@ mod tests {
         let ctx = TaskContext::default();
         let mut buf = Vec::new();
         codec
-            .try_encode(Arc::new(exec) as Arc<dyn ExecutionPlan>, &mut buf)
+            .try_encode(
+                Arc::new(exec) as Arc<dyn ExecutionPlan>,
+                &mut buf,
+                &DefaultPhysicalProtoConverter {},
+            )
             .unwrap();
-        let decoded = codec.try_decode(&buf, &[], &ctx).unwrap();
+        let decoded = codec
+            .try_decode(&buf, &[], &ctx, &DefaultPhysicalProtoConverter {})
+            .unwrap();
         let decoded = decoded.downcast_ref::<ZarrExec>().unwrap();
 
         assert!(decoded.partitions().is_empty());
@@ -777,9 +818,15 @@ mod tests {
 
         let mut buf = Vec::new();
         codec
-            .try_encode(Arc::new(exec) as Arc<dyn ExecutionPlan>, &mut buf)
+            .try_encode(
+                Arc::new(exec) as Arc<dyn ExecutionPlan>,
+                &mut buf,
+                &DefaultPhysicalProtoConverter {},
+            )
             .unwrap();
-        let decoded = codec.try_decode(&buf, &[], &ctx).unwrap();
+        let decoded = codec
+            .try_decode(&buf, &[], &ctx, &DefaultPhysicalProtoConverter {})
+            .unwrap();
         let decoded = decoded.downcast_ref::<ZarrExec>().unwrap();
 
         assert_eq!(decoded.path(), "/tmp/local.zarr");

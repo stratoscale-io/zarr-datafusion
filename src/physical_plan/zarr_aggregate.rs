@@ -347,6 +347,16 @@ impl ExecutionPlan for ZarrAggregateExec {
         "ZarrAggregateExec"
     }
 
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> Result<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        // The aggregates name columns rather than hold expressions.
+        datafusion::physical_plan::apply_expression_roots(&self.group_exprs, f)
+    }
+
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.properties
     }

@@ -90,23 +90,28 @@ impl TableProviderFactory for ZarrTableFactory {
         cmd: &CreateExternalTable,
     ) -> Result<Arc<dyn TableProvider>> {
         info!("Creating Zarr table");
+        let [location] = cmd.locations.as_slice() else {
+            return Err(DataFusionError::Plan(
+                "a Zarr table takes one location".to_string(),
+            ));
+        };
 
         // Icechunk stores are versioned Zarr repos with their own on-disk layout.
         // Detect them up front and open via the icechunk repository API, then
         // reuse the async schema-inference + read path over the resulting store
         // (parked in ZarrTable's cached_remote slot, keyed at the root prefix).
         #[cfg(feature = "icechunk")]
-        if crate::reader::icechunk_store::is_icechunk_store(&cmd.location) {
+        if crate::reader::icechunk_store::is_icechunk_store(location) {
             info!("Local icechunk store detected");
-            let store = crate::reader::icechunk_store::open_icechunk_async(&cmd.location)
+            let store = crate::reader::icechunk_store::open_icechunk_async(location)
                 .await
                 .map_err(DataFusionError::External)?;
-            return build_icechunk_table(&cmd.location, &cmd.options, store).await;
+            return build_icechunk_table(location, &cmd.options, store).await;
         }
 
-        if is_remote_url(&cmd.location) {
+        if is_remote_url(location) {
             info!("Remote URL detected - using async schema inference");
-            let (store, prefix) = create_async_store(&cmd.location)
+            let (store, prefix) = create_async_store(location)
                 .await
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
@@ -116,12 +121,12 @@ impl TableProviderFactory for ZarrTableFactory {
             if crate::reader::icechunk_store::is_icechunk_store_async(&store, &prefix).await {
                 info!("Remote icechunk store detected");
                 let ic_store = crate::reader::icechunk_store::open_icechunk_remote(
-                    &cmd.location,
+                    location,
                     icechunk_anonymous(&cmd.options),
                 )
                 .await
                 .map_err(DataFusionError::External)?;
-                return build_icechunk_table(&cmd.location, &cmd.options, ic_store).await;
+                return build_icechunk_table(location, &cmd.options, ic_store).await;
             }
 
             // Check if this is a remote VirtualiZarr store
@@ -129,7 +134,7 @@ impl TableProviderFactory for ZarrTableFactory {
                 info!("Remote VirtualiZarr store detected");
 
                 // Create the VirtualStoreAdapter asynchronously
-                let adapter = VirtualStoreAdapter::new_async(&store, &prefix, &cmd.location)
+                let adapter = VirtualStoreAdapter::new_async(&store, &prefix, location)
                     .await
                     .map_err(DataFusionError::External)?;
 
@@ -145,7 +150,7 @@ impl TableProviderFactory for ZarrTableFactory {
                     return Err(DataFusionError::Plan(format!(
                         "No arrays found in VirtualiZarr store at '{}'. \
                          Check that the URL is correct and the store is accessible.",
-                        cmd.location
+                        location
                     )));
                 }
 
@@ -154,10 +159,7 @@ impl TableProviderFactory for ZarrTableFactory {
                     "Remote VirtualiZarr table created successfully"
                 );
                 return Ok(Arc::new(ZarrTable::with_remote_virtualizarr(
-                    schema,
-                    &cmd.location,
-                    adapter,
-                    metadata,
+                    schema, location, adapter, metadata,
                 )));
             }
 
@@ -172,7 +174,7 @@ impl TableProviderFactory for ZarrTableFactory {
                 return Err(DataFusionError::Plan(format!(
                     "No arrays found in Zarr store at '{}'. \
                      Check that the URL is correct and the store is accessible.",
-                    cmd.location
+                    location
                 )));
             }
 
@@ -181,15 +183,11 @@ impl TableProviderFactory for ZarrTableFactory {
                 "Table created successfully (with cached store and metadata)"
             );
             Ok(Arc::new(ZarrTable::with_cached_remote(
-                schema,
-                &cmd.location,
-                store,
-                prefix,
-                metadata,
+                schema, location, store, prefix, metadata,
             )))
         } else {
             info!("Local path detected - using sync schema inference");
-            let (schema, metadata) = infer_schema_with_meta(&cmd.location)?;
+            let (schema, metadata) = infer_schema_with_meta(location)?;
             let schema = Arc::new(schema);
 
             // Validate that we found at least one array
@@ -197,7 +195,7 @@ impl TableProviderFactory for ZarrTableFactory {
                 return Err(DataFusionError::Plan(format!(
                     "No arrays found in Zarr store at '{}'. \
                      Check that the path is correct and contains valid Zarr data.",
-                    cmd.location
+                    location
                 )));
             }
 
@@ -207,9 +205,7 @@ impl TableProviderFactory for ZarrTableFactory {
                 "Table created successfully (with metadata for statistics)"
             );
             Ok(Arc::new(ZarrTable::with_metadata(
-                schema,
-                &cmd.location,
-                metadata,
+                schema, location, metadata,
             )))
         }
     }
