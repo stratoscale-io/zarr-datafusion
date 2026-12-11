@@ -13,15 +13,15 @@ keywords = ["zarr", "datafusion", "sql", "arrow", "scientific-data"]
 categories = ["database", "science", "data-structures"]
 
 [dependencies]
-arrow = "58"
+arrow = "60"
 async-trait = "0.1"
 bytes = "1.11"
 chrono = "0.4"
-datafusion = "54.0.0"
+datafusion = "56"
 futures = "0.3.31"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 zarrs = { version = "0.23", features = ["ndarray", "async", "zlib", "pcodec"] }
-zarrs_object_store = { version = "0.6", features = ["gcp", "aws", "http"] }
+zarrs_object_store = { version = "0.7", features = ["gcp", "aws", "http", "fs"] }
 # Icechunk store support. Optional: only pulled in by the `icechunk` feature
 # (~56 transitive crates), so the default build stays lean. zarrs_icechunk
 # provides AsyncIcechunkStore, a zarrs storage backend (zarrs_storage 0.4 traits
@@ -32,18 +32,18 @@ zarrs_object_store = { version = "0.6", features = ["gcp", "aws", "http"] }
 # and azure/http backends.
 icechunk = { version = "2.3", default-features = false, features = ["object-store-fs", "object-store-gcs", "object-store-s3"], optional = true }
 zarrs_icechunk = { version = "0.5", default-features = false, optional = true }
-parquet = { version = "58", default-features = false, features = ["arrow", "async"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "async"] }
 glob = "0.3"
 url = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-datafusion-proto = "54.0.0"
+datafusion-proto = "56"
 prost = "0.14.4"
 serde = { version = "1.0.228", features = ["derive"] }
 
 # Distributed execution (datafusion-distributed). Optional: only pulled in by the
 # `distributed` feature, which also gates the `worker` and `head` binaries.
-datafusion-distributed = { version = "2", optional = true }
+datafusion-distributed = { version = "6", optional = true }
 tonic = { version = "0.14", optional = true }
 
 [features]

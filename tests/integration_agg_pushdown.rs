@@ -11,8 +11,10 @@ use common::*;
 
 use std::sync::Arc;
 
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 
@@ -22,10 +24,16 @@ use zarr_datafusion::optimizer::CardinalityRule;
 use zarr_datafusion::physical_plan::zarr_aggregate::ZarrAggregateExec;
 use zarr_datafusion::physical_plan::zarr_exec::ZarrExec;
 
-/// Find the first `AggregateExec` whose input is a `ZarrExec`.
+/// Find the first `AggregateExec` whose input is a `ZarrExec`, through any
+/// `RepartitionExec`: DataFusion spreads a scan with fewer partitions than
+/// `target_partitions` round-robin before its partial aggregate.
 fn find_agg_over_zarr(plan: &Arc<dyn ExecutionPlan>) -> Option<(&AggregateExec, &ZarrExec)> {
     if let Some(agg) = plan.downcast_ref::<AggregateExec>() {
-        if let Some(z) = agg.input().downcast_ref::<ZarrExec>() {
+        let mut input = agg.input();
+        while let Some(repartition) = input.downcast_ref::<RepartitionExec>() {
+            input = repartition.input();
+        }
+        if let Some(z) = input.downcast_ref::<ZarrExec>() {
             return Some((agg, z));
         }
     }
@@ -223,8 +231,29 @@ async fn expression_argument_aggregates_are_value_equivalent() {
     for sql in EXPRESSION_ARG_QUERIES {
         let baseline = run(&SessionContext::new(), sql).await;
         let pushed = run(&ctx_pushdown(), sql).await;
-        assert_eq!(baseline, pushed, "value mismatch for `{sql}`");
+        assert_close(&baseline, &pushed, sql);
     }
+}
+
+/// Rendered tables that agree but for floating-point rounding: each session
+/// may sum in a different order.
+fn assert_close(baseline: &str, pushed: &str, sql: &str) {
+    let cells = |table: &str| -> Vec<String> {
+        table
+            .split(|c: char| c == '|' || c.is_whitespace())
+            .filter(|cell| !cell.is_empty() && !cell.starts_with('+'))
+            .map(String::from)
+            .collect()
+    };
+    let (a, b) = (cells(baseline), cells(pushed));
+    let close = a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| match (x.parse::<f64>(), y.parse::<f64>()) {
+                (Ok(x), Ok(y)) => (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0),
+                _ => x == y,
+            });
+    assert!(close, "value mismatch for `{sql}`:\n{baseline}\n{pushed}");
 }
 
 #[tokio::test]
@@ -321,23 +350,8 @@ async fn periodic_group_by_rewritten_to_zarr_aggregate() {
 }
 
 #[tokio::test]
-async fn periodic_group_by_enables_a_query_datafusion_cannot_run() {
-    // (1) Enabler: baseline DataFusion cannot GROUP BY date_part over a dictionary
-    //     coordinate — it asserts on the dictionary return type.
-    let base = SessionContext::new();
-    register_zarr_table(&base, "t", MONTHLY);
-    let baseline = base
-        .sql("SELECT EXTRACT(month FROM time) m, SUM(temperature) s FROM t GROUP BY EXTRACT(month FROM time)")
-        .await
-        .unwrap()
-        .collect()
-        .await;
-    assert!(
-        baseline.is_err(),
-        "baseline is expected to fail on date_part over a dict coordinate"
-    );
-
-    // (2) Anchor: GROUP BY the raw time coordinate IS baseline-valid, and pushdown
+async fn periodic_group_by_matches_datafusion() {
+    // (1) Anchor: GROUP BY the raw time coordinate IS baseline-valid, and pushdown
     //     matches it — so time-grouped aggregates are a trusted reference.
     let aggs_by_time = "SELECT SUM(temperature) AS s, COUNT(*) AS c, AVG(temperature) AS a, \
                         MIN(temperature) AS mn, MAX(temperature) AS mx \
@@ -349,7 +363,7 @@ async fn periodic_group_by_enables_a_query_datafusion_cannot_run() {
         "GROUP BY time must be equivalent"
     );
 
-    // (3) Correctness: each month has exactly one timestamp in this fixture, so the
+    // (2) Correctness: each month has exactly one timestamp in this fixture, so the
     //     month-grouped aggregates must equal the time-grouped ones (same order).
     let aggs_by_month = "SELECT SUM(temperature) AS s, COUNT(*) AS c, AVG(temperature) AS a, \
                          MIN(temperature) AS mn, MAX(temperature) AS mx \
@@ -358,6 +372,14 @@ async fn periodic_group_by_enables_a_query_datafusion_cannot_run() {
     assert_eq!(
         by_month_push, by_time_push,
         "periodic-grouped aggregates must match the time-grouped reference"
+    );
+
+    // (3) DataFusion runs the month grouping over the dictionary coordinate too,
+    //     and pushdown must agree with it.
+    let by_month_base = run_on(&SessionContext::new(), MONTHLY, aggs_by_month).await;
+    assert_eq!(
+        by_month_base, by_month_push,
+        "periodic-grouped aggregates must match DataFusion's"
     );
 }
 
@@ -436,4 +458,42 @@ async fn within_budget_group_by_is_pushed() {
     .await;
     assert!(contains_node::<ZarrAggregateExec>(&plan));
     assert!(!contains_node::<AggregateExec>(&plan));
+}
+
+fn find_node<T: ExecutionPlan + 'static>(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    if plan.downcast_ref::<T>().is_some() {
+        return Some(Arc::clone(plan));
+    }
+    plan.children().into_iter().find_map(find_node::<T>)
+}
+
+fn expressions(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
+    let mut found = vec![];
+    plan.apply_expressions(&mut |expr| {
+        found.push(expr.to_string());
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    found
+}
+
+/// What DataFusion and datafusion-distributed walk to find a plan's dynamic
+/// filters.
+#[tokio::test]
+async fn zarr_aggregate_reports_its_group_keys() {
+    let ctx = ctx_pushdown();
+    register_zarr_table(&ctx, "t", MONTHLY);
+    let plan = get_physical_plan(
+        &ctx,
+        "SELECT EXTRACT(month FROM time) AS m, SUM(temperature) AS s FROM t GROUP BY EXTRACT(month FROM time)",
+    )
+    .await;
+    let agg = find_node::<ZarrAggregateExec>(&plan).expect("pushed down");
+    let keys = expressions(&agg);
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!(keys[0].contains("date_part"), "{keys:?}");
+    let scan = find_node::<ZarrExec>(&plan).expect("a scan");
+    assert!(expressions(&scan).is_empty());
 }

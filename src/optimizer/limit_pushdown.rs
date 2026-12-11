@@ -66,7 +66,7 @@ use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use std::sync::Arc;
 use tracing::{debug, info};
 
@@ -290,7 +290,10 @@ fn push_limit_to_zarr(
         .map(|child| push_limit_to_zarr(child.clone(), effective_limit))
         .collect();
 
-    plan.with_new_children(new_children?)
+    plan.replace_children(
+        new_children?,
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )
 }
 
 #[cfg(test)]
