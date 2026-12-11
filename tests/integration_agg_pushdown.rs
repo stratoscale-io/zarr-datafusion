@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 
@@ -22,10 +23,16 @@ use zarr_datafusion::optimizer::CardinalityRule;
 use zarr_datafusion::physical_plan::zarr_aggregate::ZarrAggregateExec;
 use zarr_datafusion::physical_plan::zarr_exec::ZarrExec;
 
-/// Find the first `AggregateExec` whose input is a `ZarrExec`.
+/// Find the first `AggregateExec` whose input is a `ZarrExec`, through any
+/// `RepartitionExec`: DataFusion spreads a scan with fewer partitions than
+/// `target_partitions` round-robin before its partial aggregate.
 fn find_agg_over_zarr(plan: &Arc<dyn ExecutionPlan>) -> Option<(&AggregateExec, &ZarrExec)> {
     if let Some(agg) = plan.downcast_ref::<AggregateExec>() {
-        if let Some(z) = agg.input().downcast_ref::<ZarrExec>() {
+        let mut input = agg.input();
+        while let Some(repartition) = input.downcast_ref::<RepartitionExec>() {
+            input = repartition.input();
+        }
+        if let Some(z) = input.downcast_ref::<ZarrExec>() {
             return Some((agg, z));
         }
     }
@@ -223,8 +230,29 @@ async fn expression_argument_aggregates_are_value_equivalent() {
     for sql in EXPRESSION_ARG_QUERIES {
         let baseline = run(&SessionContext::new(), sql).await;
         let pushed = run(&ctx_pushdown(), sql).await;
-        assert_eq!(baseline, pushed, "value mismatch for `{sql}`");
+        assert_close(&baseline, &pushed, sql);
     }
+}
+
+/// Rendered tables that agree but for floating-point rounding: each session
+/// may sum in a different order.
+fn assert_close(baseline: &str, pushed: &str, sql: &str) {
+    let cells = |table: &str| -> Vec<String> {
+        table
+            .split(|c: char| c == '|' || c.is_whitespace())
+            .filter(|cell| !cell.is_empty() && !cell.starts_with('+'))
+            .map(String::from)
+            .collect()
+    };
+    let (a, b) = (cells(baseline), cells(pushed));
+    let close = a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| match (x.parse::<f64>(), y.parse::<f64>()) {
+                (Ok(x), Ok(y)) => (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0),
+                _ => x == y,
+            });
+    assert!(close, "value mismatch for `{sql}`:\n{baseline}\n{pushed}");
 }
 
 #[tokio::test]
