@@ -13,10 +13,8 @@
 //! to fit. Emits one row per group in the aggregate's output schema
 //! (`[group cols…, agg cols…]`).
 //!
-//! Note (7.5): grouping by `date_part` over a dictionary-encoded coordinate *fails*
-//! in stock DataFusion (a dictionary return-type assertion), so pushdown here is an
-//! *enabler* — it decodes the coordinate before evaluating the key, running a query
-//! the engine otherwise cannot.
+//! Note (7.5): a `date_part` key over a dictionary-encoded coordinate is evaluated
+//! on the decoded coordinate.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -83,10 +81,7 @@ pub struct ZarrAggregateExec {
     input: Arc<dyn ExecutionPlan>,
     /// `GROUP BY` key expressions over the *scan* schema, in output-schema order.
     /// Empty => global. Evaluating them per batch handles a bare coordinate column
-    /// (7.4) and a periodic function like `date_part('month', time)` (7.5) uniformly
-    /// — and, because we read the result value directly (not through DataFusion's
-    /// aggregate), a periodic group works even though DataFusion's own path asserts
-    /// on `date_part` over a dictionary-encoded coordinate.
+    /// (7.4) and a periodic function like `date_part('month', time)` (7.5) uniformly.
     group_exprs: Vec<Arc<dyn PhysicalExpr>>,
     /// Aggregates to compute, in output-schema order (after the group columns).
     aggs: Vec<AggSpec>,

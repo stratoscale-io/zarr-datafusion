@@ -349,23 +349,8 @@ async fn periodic_group_by_rewritten_to_zarr_aggregate() {
 }
 
 #[tokio::test]
-async fn periodic_group_by_enables_a_query_datafusion_cannot_run() {
-    // (1) Enabler: baseline DataFusion cannot GROUP BY date_part over a dictionary
-    //     coordinate — it asserts on the dictionary return type.
-    let base = SessionContext::new();
-    register_zarr_table(&base, "t", MONTHLY);
-    let baseline = base
-        .sql("SELECT EXTRACT(month FROM time) m, SUM(temperature) s FROM t GROUP BY EXTRACT(month FROM time)")
-        .await
-        .unwrap()
-        .collect()
-        .await;
-    assert!(
-        baseline.is_err(),
-        "baseline is expected to fail on date_part over a dict coordinate"
-    );
-
-    // (2) Anchor: GROUP BY the raw time coordinate IS baseline-valid, and pushdown
+async fn periodic_group_by_matches_datafusion() {
+    // (1) Anchor: GROUP BY the raw time coordinate IS baseline-valid, and pushdown
     //     matches it — so time-grouped aggregates are a trusted reference.
     let aggs_by_time = "SELECT SUM(temperature) AS s, COUNT(*) AS c, AVG(temperature) AS a, \
                         MIN(temperature) AS mn, MAX(temperature) AS mx \
@@ -377,7 +362,7 @@ async fn periodic_group_by_enables_a_query_datafusion_cannot_run() {
         "GROUP BY time must be equivalent"
     );
 
-    // (3) Correctness: each month has exactly one timestamp in this fixture, so the
+    // (2) Correctness: each month has exactly one timestamp in this fixture, so the
     //     month-grouped aggregates must equal the time-grouped ones (same order).
     let aggs_by_month = "SELECT SUM(temperature) AS s, COUNT(*) AS c, AVG(temperature) AS a, \
                          MIN(temperature) AS mn, MAX(temperature) AS mx \
@@ -386,6 +371,14 @@ async fn periodic_group_by_enables_a_query_datafusion_cannot_run() {
     assert_eq!(
         by_month_push, by_time_push,
         "periodic-grouped aggregates must match the time-grouped reference"
+    );
+
+    // (3) DataFusion runs the month grouping over the dictionary coordinate too,
+    //     and pushdown must agree with it.
+    let by_month_base = run_on(&SessionContext::new(), MONTHLY, aggs_by_month).await;
+    assert_eq!(
+        by_month_base, by_month_push,
+        "periodic-grouped aggregates must match DataFusion's"
     );
 }
 
