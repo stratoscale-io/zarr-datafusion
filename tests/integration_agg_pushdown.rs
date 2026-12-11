@@ -11,6 +11,7 @@ use common::*;
 
 use std::sync::Arc;
 
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -457,4 +458,42 @@ async fn within_budget_group_by_is_pushed() {
     .await;
     assert!(contains_node::<ZarrAggregateExec>(&plan));
     assert!(!contains_node::<AggregateExec>(&plan));
+}
+
+fn find_node<T: ExecutionPlan + 'static>(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    if plan.downcast_ref::<T>().is_some() {
+        return Some(Arc::clone(plan));
+    }
+    plan.children().into_iter().find_map(find_node::<T>)
+}
+
+fn expressions(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
+    let mut found = vec![];
+    plan.apply_expressions(&mut |expr| {
+        found.push(expr.to_string());
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    found
+}
+
+/// What DataFusion and datafusion-distributed walk to find a plan's dynamic
+/// filters.
+#[tokio::test]
+async fn zarr_aggregate_reports_its_group_keys() {
+    let ctx = ctx_pushdown();
+    register_zarr_table(&ctx, "t", MONTHLY);
+    let plan = get_physical_plan(
+        &ctx,
+        "SELECT EXTRACT(month FROM time) AS m, SUM(temperature) AS s FROM t GROUP BY EXTRACT(month FROM time)",
+    )
+    .await;
+    let agg = find_node::<ZarrAggregateExec>(&plan).expect("pushed down");
+    let keys = expressions(&agg);
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!(keys[0].contains("date_part"), "{keys:?}");
+    let scan = find_node::<ZarrExec>(&plan).expect("a scan");
+    assert!(expressions(&scan).is_empty());
 }
