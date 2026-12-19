@@ -429,7 +429,7 @@ impl TableProvider for ZarrTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion::logical_expr::Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -494,7 +494,7 @@ impl TableProvider for ZarrTable {
         let exec = ZarrExec::new(
             self.schema.clone(),
             self.path.clone(),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
             limit,
             self.cached_remote.clone(),
             coord_filters,

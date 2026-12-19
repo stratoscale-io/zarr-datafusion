@@ -14,7 +14,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::physical_plan::{collect, ExecutionPlan};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_proto::physical_plan::PhysicalExtensionCodec;
+use datafusion_proto::physical_plan::{DefaultPhysicalProtoConverter, PhysicalExtensionCodec};
 use zarr_datafusion::datasource::factory::ZarrTableFactory;
 use zarr_datafusion::optimizer::{CountStatisticsRule, MinMaxStatisticsRule};
 use zarr_datafusion::physical_plan::codec::ZarrPhysicalCodec;
@@ -224,8 +224,9 @@ fn shipped(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>) -> Arc<dyn Execut
             return Ok(Transformed::no(node));
         }
         let mut buf = Vec::new();
-        ZarrPhysicalCodec.try_encode(node, &mut buf)?;
-        let decoded = ZarrPhysicalCodec.try_decode(&buf, &[], &ctx.task_ctx())?;
+        let converter = DefaultPhysicalProtoConverter {};
+        ZarrPhysicalCodec.try_encode(node, &mut buf, &converter)?;
+        let decoded = ZarrPhysicalCodec.try_decode(&buf, &[], &ctx.task_ctx(), &converter)?;
         Ok(Transformed::yes(decoded))
     })
     .unwrap()

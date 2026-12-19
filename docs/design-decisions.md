@@ -120,10 +120,11 @@ Commit hashes point at the change that introduced or settled the decision.
   *computed*, not estimated — so pushdown is chosen only when the group table is
   provably bounded, never heuristically. Two payoffs beyond skipping DataFusion's
   hash-aggregate: it is the seam the exact-cardinality cost model plugs into, and — for
-  periodic grouping over a dictionary-encoded coordinate, which **fails outright in
-  stock DataFusion** (a `date_part` dictionary return-type assertion) — the operator
-  decodes the coordinate before evaluating the key and so *enables a query the engine
-  otherwise cannot run*. See `docs/exact-cardinality-optimizer.md`; verified in
+  periodic grouping over a dictionary-encoded coordinate, which failed outright in
+  DataFusion before 56 (a `date_part` dictionary return-type assertion) — the operator
+  decodes the coordinate before evaluating the key, so it ran such queries before
+  DataFusion could. Since 56 both run them, and must agree. See
+  `docs/exact-cardinality-optimizer.md`; verified in
   `tests/integration_agg_pushdown.rs`.
 
 ---

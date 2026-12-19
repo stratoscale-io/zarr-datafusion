@@ -16,7 +16,7 @@ use datafusion::common::Result;
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 
 use super::budget::{max_groups, MemoryBudget};
 use super::pushdown::{max_group_count, recognize};
@@ -173,7 +173,10 @@ impl CardinalityRule {
             .into_iter()
             .map(|c| self.annotate(Arc::clone(c)))
             .collect::<Result<Vec<_>>>()?;
-        plan.with_new_children(new_children)
+        plan.replace_children(
+            new_children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
     }
 }
 

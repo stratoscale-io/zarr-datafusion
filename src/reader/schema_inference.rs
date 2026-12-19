@@ -622,9 +622,11 @@ fn infer_coord_order_from_data_vars(
     mut coords: Vec<ZarrArrayMeta>,
     data_vars: &[ZarrArrayMeta],
 ) -> Vec<ZarrArrayMeta> {
-    // If we have nothing to infer from, keep alphabetical ordering
+    // Sorted first, so coordinates of the same size match in alphabetical
+    // order rather than the store's listing order, which object_store doesn't
+    // fix.
+    coords.sort_by(|a, b| a.name.cmp(&b.name));
     if coords.is_empty() || data_vars.is_empty() {
-        coords.sort_by(|a, b| a.name.cmp(&b.name));
         return coords;
     }
 
@@ -662,8 +664,6 @@ fn infer_coord_order_from_data_vars(
         }
     }
 
-    // Fallback to alphabetical ordering if we couldn't infer a mapping
-    coords.sort_by(|a, b| a.name.cmp(&b.name));
     coords
 }
 
@@ -1469,8 +1469,7 @@ mod tests {
         let meta = discover_arrays("data/synthetic_v2.zarr").unwrap();
 
         // 3 coordinates (native Zarr ordering): time, lat, lon.
-        // lat/lon are both size 10, so their relative order is decided by the
-        // object store's (now lexicographic) listing order.
+        // lat/lon are both size 10, so their relative order is alphabetical.
         assert_eq!(meta.coords.len(), 3);
         let coord_names: Vec<_> = meta.coords.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(coord_names, vec!["time", "lat", "lon"]);
