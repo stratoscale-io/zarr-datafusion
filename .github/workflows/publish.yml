@@ -1,45 +1,47 @@
 name: Publish
 
+# Manual only. To release, run it from a vX.Y.Z tag ("Use workflow from") with
+# dry_run off. A dry run on any ref still builds the binaries, so release build
+# times can be compared across providers without publishing anything.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Dry run (do not actually publish)'
-        required: false
-        default: 'false'
+        description: 'Dry run (build everything, publish nothing)'
         type: boolean
+        default: true
+      provider:
+        description: 'Runners to use (with "both", the release ships the Blacksmith build)'
+        type: choice
+        options: [both, blacksmith, github]
+        default: both
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  # Reuse the existing CI workflow for testing
   ci:
     uses: ./.github/workflows/test.yml
+    with:
+      provider: ${{ inputs.provider }}
+    secrets: inherit
 
   publish-crate:
     needs: ci
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latest   # packages and uploads only, nothing to compile
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Refuse a real publish outside a version tag
+        if: ${{ !inputs.dry_run && !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          echo "A real publish must run from a vX.Y.Z tag (got $GITHUB_REF)"
+          exit 1
 
       - name: Verify version matches tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -47,112 +49,85 @@ jobs:
           TAG_VERSION=${GITHUB_REF#refs/tags/v}
           CARGO_VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
           if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
-            echo "Error: Tag version ($TAG_VERSION) does not match Cargo.toml version ($CARGO_VERSION)"
+            echo "Tag version ($TAG_VERSION) does not match Cargo.toml version ($CARGO_VERSION)"
             exit 1
           fi
-          echo "Version $TAG_VERSION verified"
 
+      # --no-verify: CI already built and tested this exact commit (needs: ci)
       - name: Dry run publish
-        if: inputs.dry_run == true
-        run: cargo publish --dry-run
+        if: inputs.dry_run
+        run: cargo publish --dry-run --no-verify
 
       - name: Publish to crates.io
-        if: inputs.dry_run != true
+        if: ${{ !inputs.dry_run }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
-        run: cargo publish
+        run: cargo publish --no-verify
 
+  # Build group: RELEASE via the tuned `dist` profile (Cargo.toml), one per target.
   build-binaries:
     needs: ci
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: build ${{ matrix.target }} (${{ matrix.runner.provider }})
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          # Fully static musl build: runs on any x86_64 Linux regardless of the
-          # system glibc version (the binary VMs should download).
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            artifact: zarr-cli
-            use_zig: true
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact: zarr-cli
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact: zarr-cli
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: zarr-cli
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: zarr-cli.exe
-    runs-on: ${{ matrix.os }}
+        runner: ${{ fromJSON(needs.ci.outputs.runners) }}
+        target:
+          - x86_64-unknown-linux-gnu
+          - x86_64-unknown-linux-musl   # fully static: runs on any glibc
+    runs-on: ${{ matrix.runner.large }}
+    env:
+      USE_ZIG: ${{ contains(matrix.target, 'musl') }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: dist-${{ matrix.target }}
 
-      - name: Install cargo-zigbuild (musl)
-        if: matrix.use_zig
-        uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@v2
+        if: env.USE_ZIG == 'true'
         with:
           tool: cargo-zigbuild
 
-      - name: Build release binary (zigbuild/musl)
-        if: matrix.use_zig
-        run: cargo zigbuild --release --bin zarr-cli --target ${{ matrix.target }}
+      - name: Build (zigbuild, musl)
+        if: env.USE_ZIG == 'true'
+        run: cargo zigbuild --profile dist --bin zarr-cli --target ${{ matrix.target }}
 
-      - name: Build release binary
-        if: ${{ !matrix.use_zig }}
-        run: cargo build --release --bin zarr-cli --target ${{ matrix.target }}
+      - name: Build
+        if: env.USE_ZIG != 'true'
+        run: cargo build --profile dist --bin zarr-cli --target ${{ matrix.target }}
 
-      - name: Package binary (Unix)
-        if: matrix.os != 'windows-latest'
+      - name: Package
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czvf ../../../zarr-cli-${{ matrix.target }}.tar.gz ${{ matrix.artifact }}
+          cd target/${{ matrix.target }}/dist
+          tar czvf ../../../zarr-cli-${{ matrix.target }}.tar.gz zarr-cli
           cd ../../..
           sha256sum zarr-cli-${{ matrix.target }}.tar.gz > zarr-cli-${{ matrix.target }}.tar.gz.sha256
+          ls -lh zarr-cli-${{ matrix.target }}.tar.gz target/${{ matrix.target }}/dist/zarr-cli
 
-      - name: Package binary (Windows)
-        if: matrix.os == 'windows-latest'
-        run: |
-          cd target/${{ matrix.target }}/release
-          7z a ../../../zarr-cli-${{ matrix.target }}.zip ${{ matrix.artifact }}
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: zarr-cli-${{ matrix.target }}
+          name: zarr-cli-${{ matrix.target }}-${{ matrix.runner.provider }}
           path: zarr-cli-${{ matrix.target }}.*
 
   release:
     needs: [publish-crate, build-binaries]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      # Ship one provider's binaries: the chosen one, or Blacksmith's with "both".
+      - uses: actions/download-artifact@v4
         with:
+          pattern: zarr-cli-*-${{ inputs.provider == 'github' && 'github' || 'blacksmith' }}
           path: artifacts
           merge-multiple: true
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: artifacts/*

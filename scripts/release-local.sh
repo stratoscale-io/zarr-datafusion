@@ -33,13 +33,13 @@ command -v cargo-zigbuild >/dev/null 2>&1 \
 VERSION="$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')"
 TAG="${1:-v$VERSION}"
 
-echo "==> Building ${BIN} (${TARGET}) in release mode"
+echo "==> Building ${BIN} (${TARGET}) with the dist profile"
 rustup target add "$TARGET" >/dev/null 2>&1 || true
-cargo zigbuild --release --bin "$BIN" --target "$TARGET"
+cargo zigbuild --profile dist --bin "$BIN" --target "$TARGET"
 
 echo "==> Packaging"
 asset="${BIN}-${TARGET}.tar.gz"
-tar czf "$asset" -C "target/${TARGET}/release" "$BIN"
+tar czf "$asset" -C "target/${TARGET}/dist" "$BIN"
 sha256sum "$asset" > "${asset}.sha256"
 echo "    $asset ($(du -h "$asset" | cut -f1))"
 

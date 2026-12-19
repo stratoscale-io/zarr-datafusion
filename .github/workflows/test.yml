@@ -1,99 +1,135 @@
 name: CI
 
+# Manual only. `provider` picks where the jobs run, so GitHub-hosted runners and
+# Blacksmith can be compared on the same commit ("both" runs every job on each).
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      provider:
+        description: 'Runners to use'
+        type: choice
+        options: [both, blacksmith, github]
+        default: both
   workflow_call:
+    inputs:
+      provider:
+        type: string
+        default: both
+    outputs:
+      runners:
+        description: 'JSON list of the runner sets used (for the caller to reuse)'
+        value: ${{ jobs.runners.outputs.list }}
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0                       # no saved state in CI; smaller, faster builds
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only  # file:line in backtraces, small size
 
 jobs:
-  lint:
+  # The one place that maps a provider to runner labels.
+  # GitHub's standard ubuntu-latest is 4 vCPU / 16 GB for public repos.
+  runners:
     runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.pick.outputs.list }}
+    steps:
+      - id: pick
+        env:
+          PROVIDER: ${{ inputs.provider }}
+        run: |
+          gh='{"provider":"github","small":"ubuntu-latest","large":"ubuntu-latest"}'
+          bs='{"provider":"blacksmith","small":"blacksmith-2vcpu-ubuntu-2404","large":"blacksmith-4vcpu-ubuntu-2404"}'
+          case "$PROVIDER" in
+            github)     list="[$gh]" ;;
+            blacksmith) list="[$bs]" ;;
+            *)          list="[$gh,$bs]" ;;
+          esac
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+  # Build group: CHECK (type-check only, no codegen)
+  lint:
+    needs: runners
+    name: lint (${{ matrix.runner.provider }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.runners.outputs.list) }}
+    runs-on: ${{ matrix.runner.small }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-lint-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Check formatting
-        run: cargo fmt -- --check
+      - run: cargo fmt -- --check
+      - run: cargo clippy -- -D warnings
 
-      - name: Run clippy
-        run: cargo clippy -- -D warnings
-
-  test-macos:
-    runs-on: macos-latest
+  # Build group: INSTRUMENTED only. One dependency build serves the tests, the
+  # icechunk-feature tests, the doctests and the coverage report.
+  test:
+    needs: runners
+    name: test (${{ matrix.runner.provider }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.runners.outputs.list) }}
+    runs-on: ${{ matrix.runner.large }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
+          components: llvm-tools-preview
 
-      - name: Cache cargo registry
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Cache generated test data
+        id: data
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: macos-cargo-${{ hashFiles('**/Cargo.lock') }}
+          path: data
+          key: testdata-${{ hashFiles('scripts/generate_data.sh', 'scripts/data_gen.py', 'scripts/gen_synthetic_icechunk.py') }}
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
-
-      - name: Generate test data
-        run: ./scripts/generate_data.sh
-
-      - name: Build
-        run: cargo build --verbose
-
-      - name: Run tests
-        run: cargo test --verbose
-
-      - name: Run property tests
-        run: cargo test property_ --release -- --test-threads=1
-        timeout-minutes: 5
-
-  coverage:
-    runs-on: ubuntu-latest
-    container:
-      image: xd009642/tarpaulin:develop-nightly
-      options: --security-opt seccomp=unconfined
-    env:
-      CARGO_BUILD_JOBS: 2
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
+      - uses: astral-sh/setup-uv@v4
+        if: steps.data.outputs.cache-hit != 'true'
+        with:
+          enable-cache: true
 
       - name: Generate test data
-        run: ./scripts/generate_data.sh
+        if: steps.data.outputs.cache-hit != 'true'
+        run: |
+          ./scripts/generate_data.sh
+          uv run --with 'icechunk==2.1.0' --with 'zarr>=3' --with numpy \
+            scripts/gen_synthetic_icechunk.py data/synthetic.icechunk
 
-      - name: Run coverage (includes tests)
-        run: cargo +nightly tarpaulin --verbose --workspace --timeout 300 --out xml --skip-clean
+      - name: Tests (instrumented) + coverage
+        run: |
+          source <(cargo llvm-cov show-env --export-prefix)
+          cargo llvm-cov clean --workspace
+          cargo test
+          cargo test --features icechunk --test integration_icechunk
+          cargo test --doc
+          cargo llvm-cov report --lcov --output-path lcov.info
 
-      - name: Upload to Codecov
-        uses: codecov/codecov-action@v5
+      - uses: codecov/codecov-action@v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov.info
+          flags: ${{ matrix.runner.provider }}
           fail_ci_if_error: false

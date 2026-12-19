@@ -112,3 +112,12 @@ version = "0.50"
 # the icechunk examples index into what zarrs reads; zarrs's own version
 ndarray = "0.17"
 proptest = "1.0"
+
+# Shipped binaries (CI `publish.yml` build-binaries and scripts/release-local.sh).
+# A separate profile so everyday `cargo build --release` (benchmarks, worker/head)
+# keeps the fast-compiling defaults. Ignored when this crate is a dependency.
+[profile.dist]
+inherits = "release"
+strip = "symbols"   # drop symbol names: much smaller download, no build cost
+lto = "thin"        # optimize across crates (DataFusion/Arrow into our code)
+codegen-units = 1   # whole-crate optimization; slowest to compile, fastest binary
